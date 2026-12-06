@@ -1,17 +1,26 @@
 #!/bin/bash
 
 # ==============================================================================
-# REMNASCRYPT MANAGER v2.0
-# Автоматизированный скрипт для развертывания и управления нодой
+# REMNASCRYPT MANAGER v2.1
+# Автоматизированный скрипт для развертывания и управления нодой + Telemt WEB-Proxy
 # ==============================================================================
 
 # --- КОНФИГУРАЦИЯ И СИСТЕМНЫЕ ПУТИ ---
 REPO_URL="https://raw.githubusercontent.com/imdeist/remnascrypt/main/remnascrypt.sh"
-DIR="/opt/remnascrypt"                                 # Основная директория ноды
-WEBROOT_DIR="/var/www/remnascrypt"                     # Директория для фейк-сайта
-NGINX_SITE="/etc/nginx/sites-available/remnascrypt.conf" # Конфиг веб-сервера
-CONFIG_FILE="$DIR/docker-compose.yml"                  # Конфиг Docker-контейнера
-SCRIPT_PATH="/usr/local/bin/remnascrypt"               # Путь для системной команды
+DIR="/opt/remnascrypt"                                     # Основная директория ноды
+WEBROOT_DIR="/var/www/remnascrypt"                         # Директория для фейк-сайта
+NGINX_SITE="/etc/nginx/sites-available/remnascrypt.conf"   # Конфиг веб-сервера ноды
+CONFIG_FILE="$DIR/docker-compose.yml"                      # Конфиг Docker-контейнера ноды
+SCRIPT_PATH="/usr/local/bin/remnascrypt"                   # Путь для системной команды
+
+# --- ПУТИ ДЛЯ TELEMT WEB-PROXY ---
+TELEMT_DIR="$DIR/telemt"
+TELEMT_COMPOSE="$TELEMT_DIR/docker-compose.yml"
+TELEMT_CONFIG="$TELEMT_DIR/telemt.toml"
+TELEMT_META="$TELEMT_DIR/meta.env"
+TELEMT_NGINX="/etc/nginx/sites-available/telemt-webproxy.conf"
+TELEMT_IMAGE="ghcr.io/telemt/telemt:3.5.17"
+TELEMT_PORT="18080"
 
 # --- ЦВЕТА И ЭСТЕТИКА (ANSI Escape-коды) ---
 RESET=$'\033[0m'
@@ -36,7 +45,7 @@ draw_banner() {
     clear
     echo -e "${MAGENTA}${BOLD}╭────────────────────────────────────────────────────╮"
     echo -e "│               R E M N A S C R Y P T                │"
-    echo -e "│                 Node Manager v2.0                  │"
+    echo -e "│                 Node Manager v2.1                  │"
     echo -e "╰────────────────────────────────────────────────────╯${RESET}"
 }
 
@@ -45,7 +54,7 @@ draw_banner() {
 # ==============================================================================
 
 check_deps() {
-    local deps=(curl nginx certbot git jq unzip wget nano wireguard-tools)
+    local deps=(curl nginx certbot git jq unzip wget nano openssl)
     info "Проверка системных зависимостей..."
     
     export DEBIAN_FRONTEND=noninteractive
@@ -68,12 +77,12 @@ uninstall_all() {
     draw_banner
     echo -e "${RED}${BOLD}⚠️  ВНИМАНИЕ: АБСОЛЮТНОЕ УДАЛЕНИЕ СИСТЕМЫ ⚠️${RESET}"
     echo -e "${DIM}Будут безвозвратно удалены следующие компоненты:${RESET}"
-    echo -e "  ${RED}1.${RESET} Docker Engine, все контейнеры, образы и сети"
+    echo -e "  ${RED}1.${RESET} Docker Engine, все контейнеры (Remnawave, Telemt), образы и сети"
     echo -e "  ${RED}2.${RESET} Nginx веб-сервер и все его конфигурации"
     echo -e "  ${RED}3.${RESET} Certbot, логи и выпущенные SSL-сертификаты"
     echo -e "  ${RED}4.${RESET} Рабочие директории (/opt/remnascrypt, /var/www/remnascrypt)"
     echo -e "  ${RED}5.${RESET} Системные симлинки и команда вызова (remnascrypt)"
-    echo -e "  ${RED}6.${RESET} Оптимизация сети (BBR) и Cloudflare WARP\n"
+    echo -e "  ${RED}6.${RESET} Оптимизация сети (BBR)\n"
     
     read -r -p "Ты абсолютно уверен, что хочешь выжечь всё это? (y/n): " confirm
     if [[ "$confirm" != "y" ]]; then warn "Процесс удаления отменен."; sleep 1.5; return; fi
@@ -102,9 +111,8 @@ uninstall_all() {
     apt-get purge -yq certbot python3-certbot-nginx </dev/null>/dev/null 2>&1
     rm -rf /etc/letsencrypt /var/lib/letsencrypt /var/log/letsencrypt
 
-    # Шаг 4: Настройки сети и WARP
-    echo -e "   ${DIM}Удаление Cloudflare WARP и откат сетевых настроек...${RESET}"
-    bash <(curl -fsSL https://raw.githubusercontent.com/distillium/warp-native/main/uninstall.sh) >/dev/null 2>&1
+    # Шаг 4: Настройки сети
+    echo -e "   ${DIM}Откат сетевых настроек...${RESET}"
     rm -f /etc/sysctl.d/99-vpn-optim.conf
     sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1
     sysctl -w net.core.default_qdisc=fq_codel >/dev/null 2>&1
@@ -129,7 +137,6 @@ update_script() {
         chmod +x "$DIR/remnascrypt.sh"
         success "Скрипт успешно обновлен!"
         sleep 1.5
-        # Перезагрузка скрипта в памяти
         exec bash "$DIR/remnascrypt.sh"
     else
         error "Ошибка при скачивании обновления. Проверьте соединение."
@@ -256,34 +263,222 @@ EOF
     sleep 1.5
 }
 
-warp_menu() {
+# ==============================================================================
+# УПРАВЛЕНИЕ TELEGRAM WEB-PROXY (TELEMT В DOCKER)
+# ==============================================================================
+
+install_telemt() {
+    draw_banner
+    echo -e "${BOLD}УСТАНОВКА / НАСТРОЙКА TELEGRAM WEB-PROXY (Telemt)${RESET}\n"
+    echo -e "${DIM}Используется отдельный поддомен и локальный порт 127.0.0.1:${TELEMT_PORT}."
+    echo -e "Конфиг Xray и основной сайт ноды не затрагиваются.${RESET}\n"
+
+    read -r -p "🌐 Введите поддомен для WEB-прокси (например, tg.example.com): " T_DOMAIN
+    if [[ -z "$T_DOMAIN" ]]; then warn "Домен не указан. Отмена."; sleep 1.5; return; fi
+
+    local PUBLIC_IP=$(curl -4 -fsSL --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')
+    read -r -p "🖥️  Публичный IPv4 сервера [$PUBLIC_IP]: " INPUT_IP
+    PUBLIC_IP="${INPUT_IP:-$PUBLIC_IP}"
+
+    local T_SECRET=$(openssl rand -hex 16)
+    mkdir -p "$TELEMT_DIR" "$WEBROOT_DIR"
+
+    # Шаг 1: Временный HTTP-блок для выпуска сертификата (если ещё нет)
+    if [[ ! -f "/etc/letsencrypt/live/$T_DOMAIN/fullchain.pem" ]]; then
+        info "Выпуск SSL-сертификата для $T_DOMAIN..."
+        cat > "$TELEMT_NGINX" <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $T_DOMAIN;
+    root $WEBROOT_DIR;
+    location /.well-known/acme-challenge/ { allow all; }
+    location / { return 301 https://\$host\$request_uri; }
+}
+EOF
+        ln -sf "$TELEMT_NGINX" /etc/nginx/sites-enabled/telemt-webproxy.conf
+        nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1
+
+        if ! certbot certonly --webroot -w "$WEBROOT_DIR" -d "$T_DOMAIN" --agree-tos -m "admin@$T_DOMAIN" --non-interactive >/dev/null 2>&1; then
+            error "Не удалось получить SSL-сертификат. Проверьте A-запись для $T_DOMAIN!"
+            rm -f /etc/nginx/sites-enabled/telemt-webproxy.conf "$TELEMT_NGINX"
+            systemctl reload nginx >/dev/null 2>&1
+            sleep 3
+            return
+        fi
+        success "SSL-сертификат для $T_DOMAIN получен!"
+    else
+        info "SSL-сертификат для $T_DOMAIN уже существует, используем его."
+    fi
+
+    # Шаг 2: Конфиг Telemt
+    info "Создание конфигурации Telemt..."
+    cat > "$TELEMT_CONFIG" <<EOF
+[general]
+links_show = ["webuser"]
+
+[access.users]
+webuser = "$T_SECRET"
+
+[[server.listeners]]
+ip = "127.0.0.1"
+port = $TELEMT_PORT
+transport = "web"
+proxy_protocol = false
+reuse_allow = false
+web_client_ip_source = "x_forwarded_for"
+web_trusted_proxy_cidrs = ["127.0.0.1/32"]
+
+[web]
+enabled = true
+carrier = "websocket"
+carriers = ["websocket", "https"]
+
+[[web.vhosts]]
+host = "$T_DOMAIN"
+public_addr = "$PUBLIC_IP:443"
+
+[web.vhosts.decoy]
+mode = "static_directory"
+directory = "$WEBROOT_DIR"
+
+[[web.vhosts.profiles]]
+user = "webuser"
+secret_mode = "dd"
+EOF
+
+    # Сохраняем метаданные для вывода ссылки
+    cat > "$TELEMT_META" <<EOF
+T_DOMAIN="$T_DOMAIN"
+T_SECRET="$T_SECRET"
+EOF
+
+    # Шаг 3: Docker Compose для Telemt
+    cat > "$TELEMT_COMPOSE" <<EOF
+services:
+  telemt:
+    container_name: telemt-webproxy
+    image: $TELEMT_IMAGE
+    network_mode: host
+    restart: always
+    command: ["/etc/telemt.toml"]
+    volumes:
+      - '$TELEMT_CONFIG:/etc/telemt.toml:ro'
+      - '$WEBROOT_DIR:$WEBROOT_DIR:ro'
+EOF
+
+    # Шаг 4: Финальный конфиг Nginx (изолированный)
+    info "Настройка Nginx reverse-proxy для $T_DOMAIN..."
+    cat > "$TELEMT_NGINX" <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $T_DOMAIN;
+    root $WEBROOT_DIR;
+    location /.well-known/acme-challenge/ { allow all; }
+    location / { return 301 https://\$host\$request_uri; }
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name $T_DOMAIN;
+
+    ssl_certificate /etc/letsencrypt/live/$T_DOMAIN/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$T_DOMAIN/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    keepalive_timeout 300s;
+
+    location / {
+        proxy_pass http://127.0.0.1:$TELEMT_PORT;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+EOF
+    ln -sf "$TELEMT_NGINX" /etc/nginx/sites-enabled/telemt-webproxy.conf
+
+    if ! nginx -t >/dev/null 2>&1; then
+        error "Ошибка в конфигурации Nginx! Откатываем конфиг WEB-прокси..."
+        rm -f /etc/nginx/sites-enabled/telemt-webproxy.conf "$TELEMT_NGINX"
+        systemctl reload nginx >/dev/null 2>&1
+        sleep 3
+        return
+    fi
+    systemctl reload nginx >/dev/null 2>&1
+
+    # Шаг 5: Запуск контейнера
+    info "Запуск контейнера Telemt..."
+    cd "$TELEMT_DIR" && docker compose pull >/dev/null 2>&1 && docker compose up -d >/dev/null 2>&1
+
+    echo ""
+    success "Telegram WEB-Proxy успешно запущен!"
+    echo -e "\n🔗 ${BOLD}Ссылка для подключения в Telegram:${RESET}"
+    echo -e "${CYAN}tg://webproxy?server=${T_DOMAIN}&secret=dd${T_SECRET}${RESET}\n"
+    read -n 1 -s -r -p "Нажмите любую клавишу для продолжения..."
+}
+
+remove_telemt() {
+    info "Удаление Telegram WEB-Proxy..."
+    if [[ -f "$TELEMT_COMPOSE" ]]; then
+        cd "$TELEMT_DIR" && docker compose down >/dev/null 2>&1
+    fi
+    rm -rf "$TELEMT_DIR"
+    rm -f /etc/nginx/sites-enabled/telemt-webproxy.conf "$TELEMT_NGINX"
+    nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1
+    success "WEB-Proxy полностью удален, Nginx и Xray не затронуты."
+    sleep 2
+}
+
+telemt_menu() {
     while true; do
         draw_banner
-        local w_status="${RED}ОСТАНОВЛЕН / НЕ УСТАНОВЛЕН${RESET}"
-        # Проверяем наличие запущенного интерфейса warp или конфига
-        if ip link show warp >/dev/null 2>&1 || [[ -f "/etc/wireguard/warp.conf" ]]; then
-            w_status="${GREEN}РАБОТАЕТ${RESET}"
+        local t_status="${RED}НЕ УСТАНОВЛЕН / ОСТАНОВЛЕН${RESET}"
+        if [[ "$(docker inspect -f '{{.State.Running}}' telemt-webproxy 2>/dev/null)" == "true" ]]; then
+            t_status="${GREEN}РАБОТАЕТ${RESET}"
         fi
 
-        echo -e "${BOLD}УПРАВЛЕНИЕ CLOUDFLARE WARP (Native)${RESET}\n"
-        echo -e " Статус: $w_status\n"
-        echo -e "  1) 📥 Установить / Настроить WARP"
-        echo -e "  2) ${RED}🗑️  Удалить WARP${RESET}"
+        echo -e "${BOLD}УПРАВЛЕНИЕ TELEGRAM WEB-PROXY (Telemt Docker)${RESET}\n"
+        echo -e " Статус: $t_status\n"
+        echo -e "  1) 📥 Установить / Перенастроить WEB-Proxy"
+        echo -e "  2) 🔗 Показать ссылку подключения"
+        echo -e "  3) 🔄 Перезапустить контейнер Telemt"
+        echo -e "  4) ${RED}🗑️  Удалить WEB-Proxy${RESET}"
         echo -e "  0) 🔙 Назад в главное меню\n"
-        read -r -p " Выберите действие: " w_act
+        read -r -p " Выберите действие: " t_act
 
-        case "$w_act" in
-            1) 
-                info "Запуск установщика warp-native..."
-                bash <(curl -fsSL https://raw.githubusercontent.com/distillium/warp-native/main/install.sh)
-                echo ""; read -n 1 -s -r -p "Нажмите любую клавишу для продолжения..."
-                ;;
+        case "$t_act" in
+            1) install_telemt ;;
             2)
-                info "Удаление Cloudflare WARP..."
-                bash <(curl -fsSL https://raw.githubusercontent.com/distillium/warp-native/main/uninstall.sh)
-                success "WARP успешно удален из системы!"
-                sleep 2
+                if [[ -f "$TELEMT_META" ]]; then
+                    source "$TELEMT_META"
+                    echo -e "\n🔗 ${BOLD}Ссылка для Telegram:${RESET}"
+                    echo -e "${CYAN}tg://webproxy?server=${T_DOMAIN}&secret=dd${T_SECRET}${RESET}\n"
+                else
+                    warn "WEB-Proxy ещё не настроен."
+                fi
+                read -n 1 -s -r -p "Нажмите любую клавишу..."
                 ;;
+            3)
+                if [[ -f "$TELEMT_COMPOSE" ]]; then
+                    info "Перезапуск Telemt..."
+                    cd "$TELEMT_DIR" && docker compose restart >/dev/null 2>&1
+                    success "Контейнер Telemt перезапущен!"
+                else
+                    warn "WEB-Proxy не установлен."
+                fi
+                sleep 1.5
+                ;;
+            4) remove_telemt ;;
             0) break ;;
             *) warn "Неверный ввод."; sleep 1 ;;
         esac
@@ -316,9 +511,11 @@ show_info() {
     local port_node=$(grep -oP 'NODE_PORT=\K\d+' "$CONFIG_FILE" 2>/dev/null || echo "Не найден")
     
     local status_docker=$(docker inspect -f '{{.State.Running}}' remnascrypt 2>/dev/null)
+    local status_telemt=$(docker inspect -f '{{.State.Running}}' telemt-webproxy 2>/dev/null)
     local status_nginx=$(systemctl is-active nginx)
 
     local txt_docker=$([[ "$status_docker" == "true" ]] && echo -e "${GREEN}РАБОТАЕТ${RESET}" || echo -e "${RED}ОСТАНОВЛЕН${RESET}")
+    local txt_telemt=$([[ "$status_telemt" == "true" ]] && echo -e "${GREEN}РАБОТАЕТ${RESET}" || echo -e "${DIM}НЕ АКТИВЕН${RESET}")
     local txt_nginx=$([[ "$status_nginx" == "active" ]] && echo -e "${GREEN}РАБОТАЕТ${RESET}" || echo -e "${RED}ОСТАНОВЛЕН${RESET}")
 
     clear
@@ -330,7 +527,8 @@ show_info() {
     echo -e " 🚪 SelfSNI Порт:    ${YELLOW}$port_sni${RESET}"
     echo -e " ⚙️  Порт ноды:       ${YELLOW}$port_node${RESET}"
     echo -e " -----------------------------------"
-    echo -e " 🐳 Docker:          $txt_docker"
+    echo -e " 🐳 Remnanode:       $txt_docker"
+    echo -e " ✈️  Telemt Proxy:    $txt_telemt"
     echo -e " 🌐 Nginx:           $txt_nginx"
     echo -e ""
     
@@ -446,16 +644,14 @@ main_menu() {
     while true; do
         draw_banner
         
-        # Динамический статус BBR
         local bbr_status="${RED}[ВЫКЛ]${RESET}"
         if [[ -f "/etc/sysctl.d/99-vpn-optim.conf" ]]; then
             bbr_status="${GREEN}[ВКЛ]${RESET}"
         fi
 
-        # Динамический статус WARP
-        local warp_status="${RED}[ВЫКЛ]${RESET}"
-        if ip link show warp >/dev/null 2>&1 || [[ -f "/etc/wireguard/warp.conf" ]]; then
-            warp_status="${GREEN}[ВКЛ]${RESET}"
+        local telemt_status="${RED}[ВЫКЛ]${RESET}"
+        if [[ "$(docker inspect -f '{{.State.Running}}' telemt-webproxy 2>/dev/null)" == "true" ]]; then
+            telemt_status="${GREEN}[ВКЛ]${RESET}"
         fi
 
         echo -e "  1)  📊 Статус"
@@ -466,7 +662,7 @@ main_menu() {
         echo -e "  6)  🔑 Изменить SECRET_KEY"
         echo -e "  7)  🌐 Выбрать cap"
         echo -e "  8)  🚀 Оптимизация сети (BBR) $bbr_status"
-        echo -e "  9)  🛡️  Управление Cloudflare WARP $warp_status"
+        echo -e "  9)  ✈️  Telegram WEB-Proxy (Telemt) $telemt_status"
         echo -e "  10) 📥 Обновить скрипт"
         echo -e "  11) ${RED}🗑️  Удалить ноду${RESET}"
         echo -e "  0)  🚪 Выход\n"
@@ -516,7 +712,7 @@ main_menu() {
                 ;;
             7) select_template ;;
             8) toggle_network_optim ;;
-            9) warp_menu ;;
+            9) telemt_menu ;;
             10) update_script ;;
             11) uninstall_all ;;
             0) clear; exit 0 ;;
