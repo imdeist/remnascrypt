@@ -177,9 +177,14 @@ get_telemt_version() {
         return
     fi
 
-    local ver=$(docker exec telemt-webproxy telemt --version 2>/dev/null | awk '{print $2}')
+    local ver=$(docker logs telemt-webproxy 2>&1 | grep -oP 'Telemt MTProxy \Kv[0-9]+\.[0-9]+\.[0-9]+' | tail -n 1)
+    if [[ -z "$ver" ]]; then
+        ver=$(docker exec telemt-webproxy telemt --version 2>/dev/null | grep -oP '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+        [[ -n "$ver" ]] && ver="v$ver"
+    fi
+
     if [[ -n "$ver" ]]; then
-        echo "v$ver"
+        echo "$ver"
     else
         echo "Не определена"
     fi
