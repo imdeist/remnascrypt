@@ -1,14 +1,14 @@
 #!/bin/bash
 
 # ==============================================================================
-# REMNASCRYPT MANAGER v2.1
+# REMNASCRYPT MANAGER v2.2
 # Автоматизированный скрипт для развертывания и управления нодой + Telemt WEB-Proxy
 # ==============================================================================
 
 # --- КОНФИГУРАЦИЯ И СИСТЕМНЫЕ ПУТИ ---
 REPO_URL="https://raw.githubusercontent.com/imdeist/remnascrypt/main/remnascrypt.sh"
 DIR="/opt/remnascrypt"                                     # Основная директория ноды
-WEBROOT_DIR="/var/www/remnascrypt"                         # Директория для фейк-сайта
+WEBROOT_DIR="/var/www/remnascrypt"                         # Директория для фейк-сайта (cap)
 NGINX_SITE="/etc/nginx/sites-available/remnascrypt.conf"   # Конфиг веб-сервера ноды
 CONFIG_FILE="$DIR/docker-compose.yml"                      # Конфиг Docker-контейнера ноды
 SCRIPT_PATH="/usr/local/bin/remnascrypt"                   # Путь для системной команды
@@ -18,8 +18,7 @@ TELEMT_DIR="$DIR/telemt"
 TELEMT_COMPOSE="$TELEMT_DIR/docker-compose.yml"
 TELEMT_CONFIG="$TELEMT_DIR/telemt.toml"
 TELEMT_META="$TELEMT_DIR/meta.env"
-TELEMT_NGINX="/etc/nginx/sites-available/telemt-webproxy.conf"
-TELEMT_IMAGE="ghcr.io/telemt/telemt:3.5.17"
+TELEMT_IMAGE="ghcr.io/telemt/telemt:latest"
 TELEMT_PORT="18080"
 
 # --- ЦВЕТА И ЭСТЕТИКА (ANSI Escape-коды) ---
@@ -45,8 +44,145 @@ draw_banner() {
     clear
     echo -e "${MAGENTA}${BOLD}╭────────────────────────────────────────────────────╮"
     echo -e "│               R E M N A S C R Y P T                │"
-    echo -e "│                 Node Manager v2.1                  │"
+    echo -e "│                 Node Manager v2.2                  │"
     echo -e "╰────────────────────────────────────────────────────╯${RESET}"
+}
+
+# ==============================================================================
+# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ (NGINX И СТАТУС TELEMT)
+# ==============================================================================
+
+get_node_domain() {
+    grep -oP "live/\K[^/]+" "$CONFIG_FILE" 2>/dev/null | head -1
+}
+
+get_sni_port() {
+    grep -oP 'listen 127\.0\.0\.1:\K\d+' "$NGINX_SITE" 2>/dev/null | head -1
+}
+
+# Генерация конфига Nginx (mode: "standard" или "telemt")
+write_nginx_config() {
+    local domain="$1"
+    local sport="$2"
+    local mode="${3:-standard}"
+
+    if [[ "$mode" == "telemt" ]]; then
+        cat > "$NGINX_SITE" <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $domain;
+    root $WEBROOT_DIR;
+    location /.well-known/acme-challenge/ { allow all; }
+    location / { return 301 https://\$host\$request_uri; }
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name $domain;
+
+    ssl_certificate /etc/letsencrypt/live/$domain/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$domain/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    keepalive_timeout 300s;
+
+    location / {
+        proxy_pass http://127.0.0.1:$TELEMT_PORT;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+
+server {
+    listen 127.0.0.1:$sport ssl http2 proxy_protocol;
+    server_name $domain;
+    ssl_certificate /etc/letsencrypt/live/$domain/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$domain/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    real_ip_header proxy_protocol;
+    set_real_ip_from 127.0.0.1;
+
+    location / { return 404; }
+}
+EOF
+    else
+        cat > "$NGINX_SITE" <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $domain;
+    root $WEBROOT_DIR;
+    location /.well-known/acme-challenge/ { allow all; }
+    location / { return 301 https://\$host\$request_uri; }
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name $domain;
+    root $WEBROOT_DIR;
+
+    ssl_certificate /etc/letsencrypt/live/$domain/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$domain/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    location / { try_files \$uri \$uri/ =404; }
+}
+
+server {
+    listen 127.0.0.1:$sport ssl http2 proxy_protocol;
+    server_name $domain;
+    ssl_certificate /etc/letsencrypt/live/$domain/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$domain/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    real_ip_header proxy_protocol;
+    set_real_ip_from 127.0.0.1;
+
+    location / { return 404; }
+}
+EOF
+    fi
+}
+
+# Возвращает статус Telemt: "not_installed", "active", "error"
+get_telemt_state() {
+    if [[ ! -f "$TELEMT_COMPOSE" ]]; then
+        echo "not_installed"
+        return
+    fi
+
+    local state=$(docker inspect -f '{{.State.Status}}' telemt-webproxy 2>/dev/null)
+    if [[ "$state" == "running" ]]; then
+        echo "active"
+    else
+        echo "error"
+    fi
+}
+
+# Возвращает версию Telemt
+get_telemt_version() {
+    local state=$(get_telemt_state)
+    if [[ "$state" == "not_installed" ]]; then
+        echo "—"
+        return
+    fi
+
+    local ver=$(docker exec telemt-webproxy telemt --version 2>/dev/null | awk '{print $2}')
+    if [[ -n "$ver" ]]; then
+        echo "v$ver"
+    else
+        echo "Не определена"
+    fi
 }
 
 # ==============================================================================
@@ -264,17 +400,24 @@ EOF
 }
 
 # ==============================================================================
-# УПРАВЛЕНИЕ TELEGRAM WEB-PROXY (TELEMT В DOCKER)
+# УПРАВЛЕНИЕ TELEGRAM WEB-PROXY (TELEMT В DOCKER НА ОСНОВНОМ ДОМЕНЕ)
 # ==============================================================================
 
 install_telemt() {
     draw_banner
-    echo -e "${BOLD}УСТАНОВКА / НАСТРОЙКА TELEGRAM WEB-PROXY (Telemt)${RESET}\n"
-    echo -e "${DIM}Используется отдельный поддомен и локальный порт 127.0.0.1:${TELEMT_PORT}."
-    echo -e "Конфиг Xray и основной сайт ноды не затрагиваются.${RESET}\n"
+    local T_DOMAIN=$(get_node_domain)
+    local SPORT=$(get_sni_port)
 
-    read -r -p "🌐 Введите поддомен для WEB-прокси (например, tg.example.com): " T_DOMAIN
-    if [[ -z "$T_DOMAIN" ]]; then warn "Домен не указан. Отмена."; sleep 1.5; return; fi
+    if [[ -z "$T_DOMAIN" || -z "$SPORT" ]]; then
+        error "Не удалось определить домен ноды или порт SelfSNI из конфигов."
+        sleep 2.5
+        return
+    fi
+
+    echo -e "${BOLD}УСТАНОВКА / ПЕРЕНАСТРОЙКА TELEGRAM WEB-PROXY (Telemt)${RESET}\n"
+    echo -e " 🌐 Основной домен:  ${BOLD}$T_DOMAIN${RESET}"
+    echo -e " 🚪 Порт SelfSNI:    ${YELLOW}$SPORT${RESET} (остаётся без изменений)"
+    echo -e " 🔌 Локальный порт:  ${CYAN}127.0.0.1:$TELEMT_PORT${RESET}\n"
 
     local PUBLIC_IP=$(curl -4 -fsSL --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')
     read -r -p "🖥️  Публичный IPv4 сервера [$PUBLIC_IP]: " INPUT_IP
@@ -283,35 +426,6 @@ install_telemt() {
     local T_SECRET=$(openssl rand -hex 16)
     mkdir -p "$TELEMT_DIR" "$WEBROOT_DIR"
 
-    # Шаг 1: Временный HTTP-блок для выпуска сертификата (если ещё нет)
-    if [[ ! -f "/etc/letsencrypt/live/$T_DOMAIN/fullchain.pem" ]]; then
-        info "Выпуск SSL-сертификата для $T_DOMAIN..."
-        cat > "$TELEMT_NGINX" <<EOF
-server {
-    listen 80;
-    listen [::]:80;
-    server_name $T_DOMAIN;
-    root $WEBROOT_DIR;
-    location /.well-known/acme-challenge/ { allow all; }
-    location / { return 301 https://\$host\$request_uri; }
-}
-EOF
-        ln -sf "$TELEMT_NGINX" /etc/nginx/sites-enabled/telemt-webproxy.conf
-        nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1
-
-        if ! certbot certonly --webroot -w "$WEBROOT_DIR" -d "$T_DOMAIN" --agree-tos -m "admin@$T_DOMAIN" --non-interactive >/dev/null 2>&1; then
-            error "Не удалось получить SSL-сертификат. Проверьте A-запись для $T_DOMAIN!"
-            rm -f /etc/nginx/sites-enabled/telemt-webproxy.conf "$TELEMT_NGINX"
-            systemctl reload nginx >/dev/null 2>&1
-            sleep 3
-            return
-        fi
-        success "SSL-сертификат для $T_DOMAIN получен!"
-    else
-        info "SSL-сертификат для $T_DOMAIN уже существует, используем его."
-    fi
-
-    # Шаг 2: Конфиг Telemt
     info "Создание конфигурации Telemt..."
     cat > "$TELEMT_CONFIG" <<EOF
 [general]
@@ -347,13 +461,11 @@ user = "webuser"
 secret_mode = "dd"
 EOF
 
-    # Сохраняем метаданные для вывода ссылки
     cat > "$TELEMT_META" <<EOF
 T_DOMAIN="$T_DOMAIN"
 T_SECRET="$T_SECRET"
 EOF
 
-    # Шаг 3: Docker Compose для Telemt
     cat > "$TELEMT_COMPOSE" <<EOF
 services:
   telemt:
@@ -367,114 +479,115 @@ services:
       - '$WEBROOT_DIR:$WEBROOT_DIR:ro'
 EOF
 
-    # Шаг 4: Финальный конфиг Nginx (изолированный)
-    info "Настройка Nginx reverse-proxy для $T_DOMAIN..."
-    cat > "$TELEMT_NGINX" <<EOF
-server {
-    listen 80;
-    listen [::]:80;
-    server_name $T_DOMAIN;
-    root $WEBROOT_DIR;
-    location /.well-known/acme-challenge/ { allow all; }
-    location / { return 301 https://\$host\$request_uri; }
-}
-
-server {
-    listen 443 ssl http2;
-    listen [::]:443 ssl http2;
-    server_name $T_DOMAIN;
-
-    ssl_certificate /etc/letsencrypt/live/$T_DOMAIN/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/$T_DOMAIN/privkey.pem;
-    ssl_protocols TLSv1.2 TLSv1.3;
-    keepalive_timeout 300s;
-
-    location / {
-        proxy_pass http://127.0.0.1:$TELEMT_PORT;
-        proxy_http_version 1.1;
-        proxy_buffering off;
-        proxy_request_buffering off;
-        proxy_read_timeout 600s;
-        proxy_send_timeout 600s;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-    }
-}
-EOF
-    ln -sf "$TELEMT_NGINX" /etc/nginx/sites-enabled/telemt-webproxy.conf
+    info "Обновление конфига Nginx для $T_DOMAIN..."
+    cp "$NGINX_SITE" "${NGINX_SITE}.bak" 2>/dev/null
+    write_nginx_config "$T_DOMAIN" "$SPORT" "telemt"
 
     if ! nginx -t >/dev/null 2>&1; then
-        error "Ошибка в конфигурации Nginx! Откатываем конфиг WEB-прокси..."
-        rm -f /etc/nginx/sites-enabled/telemt-webproxy.conf "$TELEMT_NGINX"
+        error "Ошибка в конфигурации Nginx! Откатываем изменения..."
+        mv "${NGINX_SITE}.bak" "$NGINX_SITE" 2>/dev/null
         systemctl reload nginx >/dev/null 2>&1
         sleep 3
         return
     fi
+    rm -f "${NGINX_SITE}.bak"
     systemctl reload nginx >/dev/null 2>&1
 
-    # Шаг 5: Запуск контейнера
-    info "Запуск контейнера Telemt..."
-    cd "$TELEMT_DIR" && docker compose pull >/dev/null 2>&1 && docker compose up -d >/dev/null 2>&1
+    info "Загрузка образа и запуск контейнера Telemt..."
+    cd "$TELEMT_DIR" && docker compose pull >/dev/null 2>&1 && docker compose up -d --force-recreate >/dev/null 2>&1
 
-    echo ""
     success "Telegram WEB-Proxy успешно запущен!"
-    echo -e "\n🔗 ${BOLD}Ссылка для подключения в Telegram:${RESET}"
-    echo -e "${CYAN}tg://webproxy?server=${T_DOMAIN}&secret=dd${T_SECRET}${RESET}\n"
-    read -n 1 -s -r -p "Нажмите любую клавишу для продолжения..."
+    sleep 1.5
+}
+
+update_telemt() {
+    draw_banner
+    if [[ ! -f "$TELEMT_COMPOSE" ]]; then
+        warn "Telemt не установлен. Сначала выполните установку."
+        sleep 2
+        return
+    fi
+
+    local old_ver=$(get_telemt_version)
+    info "Проверка и загрузка свежего образа Telemt ($TELEMT_IMAGE)..."
+    cd "$TELEMT_DIR" || return
+    if docker compose pull >/dev/null 2>&1 && docker compose up -d --force-recreate >/dev/null 2>&1; then
+        docker image prune -f >/dev/null 2>&1
+        sleep 1.5
+        local new_ver=$(get_telemt_version)
+        success "Telemt успешно обновлён! ($old_ver → $new_ver)"
+    else
+        error "Ошибка при обновлении образа Telemt."
+    fi
+    sleep 2.5
 }
 
 remove_telemt() {
-    info "Удаление Telegram WEB-Proxy..."
-    if [[ -f "$TELEMT_COMPOSE" ]]; then
-        cd "$TELEMT_DIR" && docker compose down >/dev/null 2>&1
+    draw_banner
+    if [[ ! -f "$TELEMT_COMPOSE" ]]; then
+        warn "Telemt не установлен."
+        sleep 1.5
+        return
     fi
+
+    read -r -p "Полностью удалить Telemt (контейнер, образ, конфиги) и вернуть Nginx в исходный вид? (y/n): " confirm
+    if [[ "$confirm" != "y" ]]; then warn "Удаление отменено."; sleep 1.5; return; fi
+
+    info "Остановка и полное удаление Telemt..."
+    cd "$TELEMT_DIR" && docker compose down --rmi all --volumes --remove-orphans >/dev/null 2>&1
     rm -rf "$TELEMT_DIR"
-    rm -f /etc/nginx/sites-enabled/telemt-webproxy.conf "$TELEMT_NGINX"
-    nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1
-    success "WEB-Proxy полностью удален, Nginx и Xray не затронуты."
+
+    local T_DOMAIN=$(get_node_domain)
+    local SPORT=$(get_sni_port)
+    if [[ -n "$T_DOMAIN" && -n "$SPORT" ]]; then
+        info "Восстановление стандартной конфигурации Nginx..."
+        write_nginx_config "$T_DOMAIN" "$SPORT" "standard"
+        nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1
+    fi
+
+    success "Telemt полностью удалён. Nginx и Xray работают в штатном режиме."
     sleep 2
 }
 
 telemt_menu() {
     while true; do
         draw_banner
-        local t_status="${RED}НЕ УСТАНОВЛЕН / ОСТАНОВЛЕН${RESET}"
-        if [[ "$(docker inspect -f '{{.State.Running}}' telemt-webproxy 2>/dev/null)" == "true" ]]; then
-            t_status="${GREEN}РАБОТАЕТ${RESET}"
-        fi
+        local state=$(get_telemt_state)
+        local ver=$(get_telemt_version)
+        local t_status=""
+
+        case "$state" in
+            active)        t_status="${GREEN}АКТИВЕН${RESET} (${BOLD}$ver${RESET})" ;;
+            error)         t_status="${RED}ОШИБКА${RESET}" ;;
+            not_installed) t_status="${DIM}НЕ УСТАНОВЛЕН${RESET}" ;;
+        esac
 
         echo -e "${BOLD}УПРАВЛЕНИЕ TELEGRAM WEB-PROXY (Telemt Docker)${RESET}\n"
-        echo -e " Статус: $t_status\n"
-        echo -e "  1) 📥 Установить / Перенастроить WEB-Proxy"
-        echo -e "  2) 🔗 Показать ссылку подключения"
+        echo -e " Статус: $t_status"
+
+        if [[ "$state" != "not_installed" && -f "$TELEMT_META" ]]; then
+            source "$TELEMT_META"
+            echo -e " 🔗 Ссылка: ${CYAN}tg://webproxy?server=${T_DOMAIN}&secret=dd${T_SECRET}${RESET}"
+        fi
+
+        echo ""
+        echo -e "  1) 📥 Установить / Перенастроить Telemt"
+        echo -e "  2) ⬆️  Обновить Telemt до последней версии"
         echo -e "  3) 🔄 Перезапустить контейнер Telemt"
-        echo -e "  4) ${RED}🗑️  Удалить WEB-Proxy${RESET}"
+        echo -e "  4) ${RED}🗑️  Полностью удалить Telemt${RESET}"
         echo -e "  0) 🔙 Назад в главное меню\n"
         read -r -p " Выберите действие: " t_act
 
         case "$t_act" in
             1) install_telemt ;;
-            2)
-                if [[ -f "$TELEMT_META" ]]; then
-                    source "$TELEMT_META"
-                    echo -e "\n🔗 ${BOLD}Ссылка для Telegram:${RESET}"
-                    echo -e "${CYAN}tg://webproxy?server=${T_DOMAIN}&secret=dd${T_SECRET}${RESET}\n"
-                else
-                    warn "WEB-Proxy ещё не настроен."
-                fi
-                read -n 1 -s -r -p "Нажмите любую клавишу..."
-                ;;
+            2) update_telemt ;;
             3)
                 if [[ -f "$TELEMT_COMPOSE" ]]; then
                     info "Перезапуск Telemt..."
                     cd "$TELEMT_DIR" && docker compose restart >/dev/null 2>&1
                     success "Контейнер Telemt перезапущен!"
                 else
-                    warn "WEB-Proxy не установлен."
+                    warn "Telemt не установлен."
                 fi
                 sleep 1.5
                 ;;
@@ -493,7 +606,9 @@ show_info() {
     draw_banner
     info "Анализ конфигурации и статуса служб..."
     
-    local domain=$(grep -oP "live/\K[^/]+" "$CONFIG_FILE" | head -1 || echo "Не найден")
+    local domain=$(get_node_domain)
+    [[ -z "$domain" ]] && domain="Не найден"
+
     local node_ver=""
     local pkg_ver=$(docker exec remnascrypt sh -c 'cat /app/package.json 2>/dev/null || cat package.json 2>/dev/null' | grep -m 1 '"version":' | awk -F'"' '{print $4}')
     
@@ -507,22 +622,31 @@ show_info() {
     local raw_xray=$(docker exec remnascrypt xray -version 2>/dev/null | head -n 1 | awk '{print $2}')
     local xray_ver=$([[ -n "$raw_xray" ]] && echo "v$raw_xray" || echo "Не найдено")
     
-    local port_sni=$(grep -oP 'listen 127.0.0.1:\K\d+' "$NGINX_SITE" 2>/dev/null || echo "Не найден")
+    local port_sni=$(get_sni_port)
+    [[ -z "$port_sni" ]] && port_sni="Не найден"
     local port_node=$(grep -oP 'NODE_PORT=\K\d+' "$CONFIG_FILE" 2>/dev/null || echo "Не найден")
     
     local status_docker=$(docker inspect -f '{{.State.Running}}' remnascrypt 2>/dev/null)
-    local status_telemt=$(docker inspect -f '{{.State.Running}}' telemt-webproxy 2>/dev/null)
     local status_nginx=$(systemctl is-active nginx)
 
     local txt_docker=$([[ "$status_docker" == "true" ]] && echo -e "${GREEN}РАБОТАЕТ${RESET}" || echo -e "${RED}ОСТАНОВЛЕН${RESET}")
-    local txt_telemt=$([[ "$status_telemt" == "true" ]] && echo -e "${GREEN}РАБОТАЕТ${RESET}" || echo -e "${DIM}НЕ АКТИВЕН${RESET}")
     local txt_nginx=$([[ "$status_nginx" == "active" ]] && echo -e "${GREEN}РАБОТАЕТ${RESET}" || echo -e "${RED}ОСТАНОВЛЕН${RESET}")
+
+    local telemt_state=$(get_telemt_state)
+    local telemt_ver=$(get_telemt_version)
+    local txt_telemt=""
+    case "$telemt_state" in
+        active)        txt_telemt="${GREEN}АКТИВЕН${RESET}" ;;
+        error)         txt_telemt="${RED}ОШИБКА${RESET}" ;;
+        not_installed) txt_telemt="${DIM}НЕ УСТАНОВЛЕН${RESET}" ;;
+    esac
 
     clear
     draw_banner
     echo -e " 🌐 Домен:           ${BOLD}$domain${RESET}"
     echo -e " 📦 Remnanode:       ${BOLD}$node_ver${RESET}"
     echo -e " ⚡ Xray Core:       ${BOLD}$xray_ver${RESET}"
+    echo -e " ✈️  Telemt Core:     ${BOLD}$telemt_ver${RESET}"
     echo -e " -----------------------------------"
     echo -e " 🚪 SelfSNI Порт:    ${YELLOW}$port_sni${RESET}"
     echo -e " ⚙️  Порт ноды:       ${YELLOW}$port_node${RESET}"
@@ -573,36 +697,7 @@ EOF
     success "SSL-сертификаты успешно получены и активированы!"
     
     info "Развертывание финальной конфигурации Nginx..."
-    cat > "$NGINX_SITE" <<EOF
-server {
-    listen 80; server_name $DOMAIN; root $WEBROOT_DIR;
-    location /.well-known/acme-challenge/ { allow all; }
-    location / { return 301 https://\$host\$request_uri; }
-}
-
-server {
-    listen 443 ssl http2;
-    server_name $DOMAIN;
-    root $WEBROOT_DIR;
-    
-    ssl_certificate /etc/letsencrypt/live/$DOMAIN/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/$DOMAIN/privkey.pem;
-    ssl_protocols TLSv1.2 TLSv1.3;
-    
-    location / { try_files \$uri \$uri/ =404; }
-}
-
-server {
-    listen 127.0.0.1:$SPORT ssl http2 proxy_protocol;
-    server_name $DOMAIN;
-    ssl_certificate /etc/letsencrypt/live/$DOMAIN/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/$DOMAIN/privkey.pem;
-    ssl_protocols TLSv1.2 TLSv1.3;
-    real_ip_header proxy_protocol; set_real_ip_from 127.0.0.1;
-    
-    location / { return 404; }
-}
-EOF
+    write_nginx_config "$DOMAIN" "$SPORT" "standard"
     systemctl restart nginx >/dev/null 2>&1
     
     info "Сборка контейнера Remnascrypt через Docker Compose..."
@@ -649,10 +744,13 @@ main_menu() {
             bbr_status="${GREEN}[ВКЛ]${RESET}"
         fi
 
-        local telemt_status="${RED}[ВЫКЛ]${RESET}"
-        if [[ "$(docker inspect -f '{{.State.Running}}' telemt-webproxy 2>/dev/null)" == "true" ]]; then
-            telemt_status="${GREEN}[ВКЛ]${RESET}"
-        fi
+        local telemt_state=$(get_telemt_state)
+        local telemt_status=""
+        case "$telemt_state" in
+            active)        telemt_status="${GREEN}[АКТИВЕН]${RESET}" ;;
+            error)         telemt_status="${RED}[ОШИБКА]${RESET}" ;;
+            not_installed) telemt_status="${DIM}[НЕ УСТАНОВЛЕН]${RESET}" ;;
+        esac
 
         echo -e "  1)  📊 Статус"
         echo -e "  2)  ⚡ Обновить ядро Xray"
