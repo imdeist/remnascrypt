@@ -70,7 +70,6 @@ write_nginx_config() {
         cat > "$NGINX_SITE" <<EOF
 server {
     listen 80;
-    listen [::]:80;
     server_name $domain;
     root $WEBROOT_DIR;
     location /.well-known/acme-challenge/ { allow all; }
@@ -79,7 +78,6 @@ server {
 
 server {
     listen 443 ssl http2;
-    listen [::]:443 ssl http2;
     server_name $domain;
 
     ssl_certificate /etc/letsencrypt/live/$domain/fullchain.pem;
@@ -119,7 +117,6 @@ EOF
         cat > "$NGINX_SITE" <<EOF
 server {
     listen 80;
-    listen [::]:80;
     server_name $domain;
     root $WEBROOT_DIR;
     location /.well-known/acme-challenge/ { allow all; }
@@ -128,7 +125,6 @@ server {
 
 server {
     listen 443 ssl http2;
-    listen [::]:443 ssl http2;
     server_name $domain;
     root $WEBROOT_DIR;
 
@@ -177,12 +173,7 @@ get_telemt_version() {
         return
     fi
 
-    local ver=$(docker logs telemt-webproxy 2>&1 | grep -oP 'Telemt MTProxy \Kv[0-9]+\.[0-9]+\.[0-9]+' | tail -n 1)
-    if [[ -z "$ver" ]]; then
-        ver=$(docker exec telemt-webproxy telemt --version 2>/dev/null | grep -oP '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
-        [[ -n "$ver" ]] && ver="v$ver"
-    fi
-
+    local ver=$(docker logs telemt-webproxy 2>&1 | head -n 50 | grep -oP 'Telemt MTProxy \Kv[0-9]+\.[0-9]+\.[0-9]+' | tail -n 1)
     if [[ -n "$ver" ]]; then
         echo "$ver"
     else
@@ -274,13 +265,16 @@ uninstall_all() {
 update_script() {
     draw_banner
     info "Загрузка последней версии скрипта из репозитория..."
-    if curl -fsSL "$REPO_URL" -o "$DIR/remnascrypt.sh"; then
+    local tmp_script="/tmp/remnascrypt.sh.tmp"
+    if curl -fsSL "$REPO_URL" -o "$tmp_script" && bash -n "$tmp_script"; then
+        mv "$tmp_script" "$DIR/remnascrypt.sh"
         chmod +x "$DIR/remnascrypt.sh"
         success "Скрипт успешно обновлен!"
         sleep 1.5
         exec bash "$DIR/remnascrypt.sh"
     else
-        error "Ошибка при скачивании обновления. Проверьте соединение."
+        rm -f "$tmp_script"
+        error "Ошибка скачивания или повреждённый файл обновления. Текущая версия сохранена."
         sleep 2
     fi
 }
