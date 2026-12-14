@@ -1,8 +1,8 @@
 #!/bin/bash
 
 # ==============================================================================
-# REMNASCRYPT MANAGER v2.2
-# Автоматизированный скрипт для развертывания и управления нодой + Telemt WEB-Proxy
+# REMNASCRYPT MANAGER v2.3
+# Автоматизированный скрипт для развертывания и управления нодой + Telemt + Geo
 # ==============================================================================
 
 # --- КОНФИГУРАЦИЯ И СИСТЕМНЫЕ ПУТИ ---
@@ -20,6 +20,13 @@ TELEMT_CONFIG="$TELEMT_DIR/telemt.toml"
 TELEMT_META="$TELEMT_DIR/meta.env"
 TELEMT_IMAGE="ghcr.io/telemt/telemt:latest"
 TELEMT_PORT="18080"
+
+# --- ПУТИ ДЛЯ ГЕО-СПИСКОВ (GEO-ROUTING) ---
+GEO_META="$DIR/geo.env"
+GEO_UPDATE_SCRIPT="$DIR/update-geo.sh"
+GEOSITE_FILE="$DIR/geosite-ru.dat"
+GEOIP_FILE="$DIR/geoip-ru.dat"
+GEO_CRON_TAG="# remnascrypt-geo-update"
 
 # --- ЦВЕТА И ЭСТЕТИКА (ANSI Escape-коды) ---
 RESET=$'\033[0m'
@@ -44,12 +51,12 @@ draw_banner() {
     clear
     echo -e "${MAGENTA}${BOLD}╭────────────────────────────────────────────────────╮"
     echo -e "│               R E M N A S C R Y P T                │"
-    echo -e "│                 Node Manager v2.2                  │"
+    echo -e "│                 Node Manager v2.3                  │"
     echo -e "╰────────────────────────────────────────────────────╯${RESET}"
 }
 
 # ==============================================================================
-# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ (NGINX И СТАТУС TELEMT)
+# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ (NGINX, TELEMT И GEO СТАТУСЫ)
 # ==============================================================================
 
 get_node_domain() {
@@ -181,17 +188,41 @@ get_telemt_version() {
     fi
 }
 
+# Возвращает статус Гео-списков: "not_installed", "active", "broken"
+get_geo_state() {
+    if [[ ! -f "$GEO_META" ]]; then
+        echo "not_installed"
+        return
+    fi
+
+    if [[ -s "$GEOSITE_FILE" && -s "$GEOIP_FILE" ]] && grep -q "geosite-ru.dat" "$CONFIG_FILE" 2>/dev/null; then
+        echo "active"
+    else
+        echo "broken"
+    fi
+}
+
+# Возвращает название установленного Гео-списка
+get_geo_name() {
+    if [[ -f "$GEO_META" ]]; then
+        source "$GEO_META"
+        echo "${GEO_NAME:-Unknown}"
+    else
+        echo "Не установлены"
+    fi
+}
+
 # ==============================================================================
 # СИСТЕМНЫЕ ФУНКЦИИ И УТИЛИТЫ
 # ==============================================================================
 
 check_deps() {
-    local deps=(curl nginx certbot git jq unzip wget nano openssl)
+    local deps=(curl nginx certbot git jq unzip wget nano openssl cron)
     info "Проверка системных зависимостей..."
     
     export DEBIAN_FRONTEND=noninteractive
     for dep in "${deps[@]}"; do
-        if ! command -v "$dep" &> /dev/null; then
+        if ! command -v "$dep" &> /dev/null && ! dpkg -s "$dep" &> /dev/null; then
             echo -e "   ${DIM}Установка пакета: $dep...${RESET}"
             apt-get update >/dev/null 2>&1
             apt-get install -yq "$dep" >/dev/null 2>&1
@@ -212,8 +243,8 @@ uninstall_all() {
     echo -e "  ${RED}1.${RESET} Docker Engine, все контейнеры (Remnawave, Telemt), образы и сети"
     echo -e "  ${RED}2.${RESET} Nginx веб-сервер и все его конфигурации"
     echo -e "  ${RED}3.${RESET} Certbot, логи и выпущенные SSL-сертификаты"
-    echo -e "  ${RED}4.${RESET} Рабочие директории (/opt/remnascrypt, /var/www/remnascrypt)"
-    echo -e "  ${RED}5.${RESET} Системные симлинки и команда вызова (remnascrypt)"
+    echo -e "  ${RED}4.${RESET} Рабочие директории (/opt/remnascrypt, /var/www/remnascrypt) и Geo-базы"
+    echo -e "  ${RED}5.${RESET} Системные симлинки, cron-задачи и команда вызова (remnascrypt)"
     echo -e "  ${RED}6.${RESET} Оптимизация сети (BBR)\n"
     
     read -r -p "Ты абсолютно уверен, что хочешь выжечь всё это? (y/n): " confirm
@@ -221,6 +252,9 @@ uninstall_all() {
 
     info "Запущен процесс полной очистки сервера..."
     export DEBIAN_FRONTEND=noninteractive
+
+    # Очистка Cron от гео-обновлений
+    crontab -l 2>/dev/null | grep -v "$GEO_CRON_TAG" | grep -v "$GEO_UPDATE_SCRIPT" | crontab - 2>/dev/null
 
     # Шаг 1: Docker
     if command -v docker &> /dev/null; then
@@ -396,6 +430,258 @@ EOF
         success "Сетевые параметры ядра оптимизированы!"
     fi
     sleep 1.5
+}
+
+# ==============================================================================
+# УПРАВЛЕНИЕ ГЕО-СПИСКАМИ МАРШРУТИЗАЦИИ (GEO-ROUTING)
+# ==============================================================================
+
+install_geo_preset() {
+    local preset_id="$1"
+    local g_name=""
+    local url_geosite=""
+    local url_geoip=""
+    local g_hint=""
+
+    case "$preset_id" in
+        1)
+            g_name="RunetFreedom (russia-v2ray-rules-dat)"
+            url_geosite="https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat"
+            url_geoip="https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat"
+            g_hint="Теги: ext:geosite-ru.dat:ru-blocked, category-ru, ru-available-only-inside | ext:geoip-ru.dat:ru, ru-blocked"
+            ;;
+        2)
+            g_name="Re:filter (1andrevich/Re-filter-lists)"
+            url_geosite="https://github.com/1andrevich/Re-filter-lists/releases/latest/download/geosite.dat"
+            url_geoip="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat"
+            g_hint="Теги: ext:geosite-ru.dat:refilter | ext:geoip-ru.dat:ru"
+            ;;
+        3)
+            g_name="HydraRoute / RoscomVPN (hydraponique)"
+            url_geosite="https://github.com/hydraponique/roscomvpn-geosite/releases/latest/download/geosite.dat"
+            url_geoip="https://github.com/hydraponique/roscomvpn-geoip/releases/latest/download/geoip.dat"
+            g_hint="Теги: ext:geosite-ru.dat:ru-blocked, category-ru | ext:geoip-ru.dat:ru, ru-blocked"
+            ;;
+        4)
+            g_name="Loyalsoldier (v2ray-rules-dat Global)"
+            url_geosite="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
+            url_geoip="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat"
+            g_hint="Теги: ext:geosite-ru.dat:category-ru, category-ads-all | ext:geoip-ru.dat:ru"
+            ;;
+        *)
+            return
+            ;;
+    esac
+
+    echo ""
+    info "Загрузка баз [$g_name]..."
+
+    # Страховка на случай, если Docker ранее создал пустую папку вместо файла
+    [[ -d "$GEOSITE_FILE" ]] && rm -rf "$GEOSITE_FILE"
+    [[ -d "$GEOIP_FILE" ]] && rm -rf "$GEOIP_FILE"
+
+    local tmp_site="${GEOSITE_FILE}.tmp"
+    local tmp_ip="${GEOIP_FILE}.tmp"
+
+    if ! curl -fL --max-time 120 -o "$tmp_site" "$url_geosite" || [[ ! -s "$tmp_site" ]]; then
+        rm -f "$tmp_site" "$tmp_ip"
+        error "Ошибка скачивания geosite.dat! Проверьте доступ к GitHub."
+        sleep 2.5
+        return
+    fi
+
+    if ! curl -fL --max-time 120 -o "$tmp_ip" "$url_geoip" || [[ ! -s "$tmp_ip" ]]; then
+        rm -f "$tmp_site" "$tmp_ip"
+        error "Ошибка скачивания geoip.dat! Проверьте доступ к GitHub."
+        sleep 2.5
+        return
+    fi
+
+    # Сохраняем inode при перезаписи существующих файлов
+    if [[ -f "$GEOSITE_FILE" ]]; then
+        cat "$tmp_site" > "$GEOSITE_FILE" && rm -f "$tmp_site"
+    else
+        mv "$tmp_site" "$GEOSITE_FILE"
+    fi
+
+    if [[ -f "$GEOIP_FILE" ]]; then
+        cat "$tmp_ip" > "$GEOIP_FILE" && rm -f "$tmp_ip"
+    else
+        mv "$tmp_ip" "$GEOIP_FILE"
+    fi
+
+    chmod 644 "$GEOSITE_FILE" "$GEOIP_FILE"
+
+    info "Запись метаданных и генерация скрипта автообновления..."
+    cat > "$GEO_META" <<EOF
+GEO_ID="$preset_id"
+GEO_NAME="$g_name"
+URL_GEOSITE="$url_geosite"
+URL_GEOIP="$url_geoip"
+GEO_HINT="$g_hint"
+GEO_UPDATED="$(date '+%Y-%m-%d %H:%M')"
+EOF
+
+    cat > "$GEO_UPDATE_SCRIPT" <<'EOF'
+#!/bin/bash
+set -e
+DIR="/opt/remnascrypt"
+source "$DIR/geo.env"
+
+cd "$DIR"
+curl -sfL --max-time 120 -o geosite-ru.dat.tmp "$URL_GEOSITE"
+curl -sfL --max-time 120 -o geoip-ru.dat.tmp "$URL_GEOIP"
+
+if [[ -s geosite-ru.dat.tmp && -s geoip-ru.dat.tmp ]]; then
+    cat geosite-ru.dat.tmp > geosite-ru.dat
+    cat geoip-ru.dat.tmp > geoip-ru.dat
+    rm -f geosite-ru.dat.tmp geoip-ru.dat.tmp
+    sed -i "s/^GEO_UPDATED=.*/GEO_UPDATED=\"$(date '+%Y-%m-%d %H:%M')\"/" "$DIR/geo.env"
+    docker restart remnascrypt >/dev/null 2>&1
+else
+    rm -f geosite-ru.dat.tmp geoip-ru.dat.tmp
+    exit 1
+fi
+EOF
+    chmod +x "$GEO_UPDATE_SCRIPT"
+
+    info "Настройка еженедельного обновления в Cron (Пн в 04:00)..."
+    systemctl enable --now cron >/dev/null 2>&1 || true
+    (crontab -l 2>/dev/null | grep -v "$GEO_CRON_TAG" | grep -v "$GEO_UPDATE_SCRIPT"; echo "0 4 * * 1 $GEO_UPDATE_SCRIPT >/dev/null 2>&1 $GEO_CRON_TAG") | crontab -
+
+    info "Проброс файлов в docker-compose.yml..."
+    if ! grep -q "geosite-ru.dat" "$CONFIG_FILE"; then
+        sed -i '/volumes:/a \      - '\''./geosite-ru.dat:/usr/local/share/xray/geosite-ru.dat:ro'\''' "$CONFIG_FILE"
+    fi
+    if ! grep -q "geoip-ru.dat" "$CONFIG_FILE"; then
+        sed -i '/volumes:/a \      - '\''./geoip-ru.dat:/usr/local/share/xray/geoip-ru.dat:ro'\''' "$CONFIG_FILE"
+    fi
+
+    info "Перезапуск Docker-контейнера ноды..."
+    cd "$DIR" && docker compose up -d --force-recreate >/dev/null 2>&1
+
+    success "Гео-списки [$g_name] успешно установлены и подключены!"
+    echo -e " ${DIM}$g_hint${RESET}"
+    sleep 3
+}
+
+force_update_geo() {
+    if [[ ! -x "$GEO_UPDATE_SCRIPT" || ! -f "$GEO_META" ]]; then
+        warn "Гео-списки ещё не установлены."
+        sleep 1.5
+        return
+    fi
+
+    info "Принудительное обновление текущих гео-баз и рестарт ноды..."
+    if bash "$GEO_UPDATE_SCRIPT"; then
+        success "Базы успешно обновлены до последней версии, контейнер перезапущен!"
+    else
+        error "Не удалось обновить базы (ошибка сети или GitHub). Старые файлы сохранены."
+    fi
+    sleep 2
+}
+
+rollback_geo() {
+    if [[ "$(get_geo_state)" == "not_installed" ]] && ! grep -q "geosite-ru.dat" "$CONFIG_FILE" 2>/dev/null; then
+        warn "Гео-списки не установлены, откатывать нечего."
+        sleep 1.5
+        return
+    fi
+
+    echo ""
+    echo -e "${YELLOW}${BOLD}⚠️  ВНИМАНИЕ ПЕРЕД ОТКАТОМ:${RESET}"
+    echo -e "${DIM}Убедитесь, что в панели Remnawave (Config Profile этой ноды) вы убрали правила${RESET}"
+    echo -e "${DIM}с префиксом ext:geosite-ru.dat и ext:geoip-ru.dat, иначе Xray выдаст ошибку при старте!${RESET}\n"
+
+    read -r -p "Полностью удалить гео-списки, задачу Cron, маунты из Docker и перезапустить ноду? (y/n): " confirm
+    if [[ "$confirm" != "y" ]]; then
+        warn "Откат отменён."
+        sleep 1.5
+        return
+    fi
+
+    info "Удаление задачи автообновления из Cron..."
+    crontab -l 2>/dev/null | grep -v "$GEO_CRON_TAG" | grep -v "$GEO_UPDATE_SCRIPT" | crontab - 2>/dev/null
+
+    info "Очистка docker-compose.yml от гео-файлов..."
+    sed -i '/geosite-ru\.dat/d' "$CONFIG_FILE"
+    sed -i '/geoip-ru\.dat/d' "$CONFIG_FILE"
+
+    info "Пересоздание Docker-контейнера ноды без гео-списков..."
+    cd "$DIR" && docker compose up -d --force-recreate >/dev/null 2>&1
+
+    info "Удаление файлов списков и скрипта автообновления..."
+    rm -rf "$GEOSITE_FILE" "$GEOIP_FILE" "${GEOSITE_FILE}.tmp" "${GEOIP_FILE}.tmp" "$GEO_UPDATE_SCRIPT" "$GEO_META"
+
+    success "Откат выполнен! Система и контейнер вернулись в исходное состояние."
+    sleep 2.5
+}
+
+geo_menu() {
+    while true; do
+        draw_banner
+        local g_state=$(get_geo_state)
+        local g_status=""
+        local g_name="—"
+        local g_updated="—"
+        local g_sizes="—"
+        local g_hint=""
+
+        if [[ -f "$GEO_META" ]]; then
+            source "$GEO_META"
+            g_name="${GEO_NAME:-Unknown}"
+            g_updated="${GEO_UPDATED:-—}"
+            g_hint="${GEO_HINT:-}"
+        fi
+
+        case "$g_state" in
+            active)
+                local sz_site=$(du -h "$GEOSITE_FILE" 2>/dev/null | awk '{print $1}')
+                local sz_ip=$(du -h "$GEOIP_FILE" 2>/dev/null | awk '{print $1}')
+                g_sizes="geosite: ${sz_site:-0} | geoip: ${sz_ip:-0}"
+                g_status="${GREEN}АКТИВНЫ${RESET}"
+                ;;
+            broken)
+                g_status="${RED}ПОВРЕЖДЕНЫ / НЕ ПРИМОНТИРОВАНЫ${RESET}"
+                ;;
+            not_installed)
+                g_status="${DIM}НЕ УСТАНОВЛЕНЫ (используются стандартные Xray)${RESET}"
+                ;;
+        esac
+
+        echo -e "${BOLD}УПРАВЛЕНИЕ ГЕО-СПИСКАМИ МАРШРУТИЗАЦИИ (Geo-Routing)${RESET}\n"
+        echo -e " Статус:      $g_status"
+        if [[ "$g_state" != "not_installed" ]]; then
+            echo -e " Выбран сет:  ${CYAN}${BOLD}$g_name${RESET}"
+            echo -e " Размер баз:  ${DIM}$g_sizes${RESET}"
+            echo -e " Обновлено:   ${DIM}$g_updated (автообновление: Пн 04:00)${RESET}"
+            [[ -n "$g_hint" ]] && echo -e " Подсказка:   ${YELLOW}$g_hint${RESET}"
+        fi
+
+        echo -e "\n${BOLD}Выберите набор гео-списков для установки / смены:${RESET}"
+        echo -e "  1) 🇷🇺 ${BOLD}RunetFreedom${RESET} (russia-v2ray-rules-dat) ${GREEN}[Рекомендуется]${RESET}"
+        echo -e "     ${DIM}Полный комбайн: Re:filter + Antifilter + category-ru + ru-available-only-inside${RESET}"
+        echo -e "  2) 🛡️  ${BOLD}Re:filter${RESET} (1andrevich/Re-filter-lists + Loyalsoldier GeoIP)"
+        echo -e "     ${DIM}Легковесные и точные списки блокировок РКН без лишнего мусора${RESET}"
+        echo -e "  3) ⚡ ${BOLD}HydraRoute / RoscomVPN${RESET} (hydraponique geosite + geoip)"
+        echo -e "     ${DIM}Агрегированные списки РКН, сервисов и российских подсетей${RESET}"
+        echo -e "  4) 🌐 ${BOLD}Loyalsoldier${RESET} (v2ray-rules-dat Global)"
+        echo -e "     ${DIM}Классическая международная расширенная база доменов, рекламы и IP${RESET}"
+        echo -e " ----------------------------------------------------"
+        echo -e "  5) 🔄 Принудительно обновить текущие списки сейчас"
+        echo -e "  6) ${RED}🗑️  Откатить всё (удалить списки, Cron и маунты из Docker)${RESET}"
+        echo -e "  0) 🔙 Назад в главное меню\n"
+
+        read -r -p " Выберите действие [0-6]: " g_act
+
+        case "$g_act" in
+            1|2|3|4) install_geo_preset "$g_act" ;;
+            5) force_update_geo ;;
+            6) rollback_geo ;;
+            0) break ;;
+            *) warn "Неверный ввод, выберите пункт от 0 до 6."; sleep 1 ;;
+        esac
+    done
 }
 
 # ==============================================================================
@@ -640,12 +926,22 @@ show_info() {
         not_installed) txt_telemt="${DIM}НЕ УСТАНОВЛЕН${RESET}" ;;
     esac
 
+    local geo_state=$(get_geo_state)
+    local geo_name=$(get_geo_name)
+    local txt_geo=""
+    case "$geo_state" in
+        active)        txt_geo="${GREEN}$geo_name${RESET}" ;;
+        broken)        txt_geo="${RED}ОШИБКА ($geo_name)${RESET}" ;;
+        not_installed) txt_geo="${DIM}Стандартные Xray${RESET}" ;;
+    esac
+
     clear
     draw_banner
     echo -e " 🌐 Домен:           ${BOLD}$domain${RESET}"
     echo -e " 📦 Remnanode:       ${BOLD}$node_ver${RESET}"
     echo -e " ⚡ Xray Core:       ${BOLD}$xray_ver${RESET}"
     echo -e " ✈️  Telemt Core:     ${BOLD}$telemt_ver${RESET}"
+    echo -e " 🌍 Geo-списки:      ${BOLD}$txt_geo${RESET}"
     echo -e " -----------------------------------"
     echo -e " 🚪 SelfSNI Порт:    ${YELLOW}$port_sni${RESET}"
     echo -e " ⚙️  Порт ноды:       ${YELLOW}$port_node${RESET}"
@@ -751,6 +1047,17 @@ main_menu() {
             not_installed) telemt_status="${DIM}[НЕ УСТАНОВЛЕН]${RESET}" ;;
         esac
 
+        local geo_state=$(get_geo_state)
+        local geo_status=""
+        case "$geo_state" in
+            active)
+                local short_geo=$(get_geo_name | awk '{print $1}')
+                geo_status="${GREEN}[$short_geo]${RESET}"
+                ;;
+            broken)        geo_status="${RED}[ОШИБКА]${RESET}" ;;
+            not_installed) geo_status="${DIM}[ВЫКЛ]${RESET}" ;;
+        esac
+
         echo -e "  1)  📊 Статус"
         echo -e "  2)  ⚡ Обновить ядро Xray"
         echo -e "  3)  🔄 Перезагрузить Docker"
@@ -760,11 +1067,12 @@ main_menu() {
         echo -e "  7)  🌐 Выбрать cap"
         echo -e "  8)  🚀 Оптимизация сети (BBR) $bbr_status"
         echo -e "  9)  ✈️  Telegram WEB-Proxy (Telemt) $telemt_status"
-        echo -e "  10) 📥 Обновить скрипт"
-        echo -e "  11) ${RED}🗑️  Удалить ноду${RESET}"
+        echo -e "  10) 🌍 Гео-списки маршрутизации $geo_status"
+        echo -e "  11) 📥 Обновить скрипт"
+        echo -e "  12) ${RED}🗑️  Удалить ноду${RESET}"
         echo -e "  0)  🚪 Выход\n"
         
-        read -r -p " Выберите действие [0-11]: " act
+        read -r -p " Выберите действие [0-12]: " act
 
         case "$act" in
             1) show_info ;;
@@ -810,10 +1118,11 @@ main_menu() {
             7) select_template ;;
             8) toggle_network_optim ;;
             9) telemt_menu ;;
-            10) update_script ;;
-            11) uninstall_all ;;
+            10) geo_menu ;;
+            11) update_script ;;
+            12) uninstall_all ;;
             0) clear; exit 0 ;;
-            *) warn "Неверный ввод, выберите пункт от 0 до 11."; sleep 1 ;;
+            *) warn "Неверный ввод, выберите пункт от 0 до 12."; sleep 1 ;;
         esac
     done
 }
